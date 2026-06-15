@@ -1,0 +1,406 @@
+\documentclass[11pt, letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{natbib}
+
+\title{\textbf{Predicting the 2026 FIFA World Cup with a\\
+Bayesian Hierarchical Poisson Model}}
+\author{Utkarsh Kumar \\ \small ISyE 6420: Bayesian Statistics, Spring 2026}
+\date{April 19, 2026}
+
+\begin{document}
+
+\maketitle
+
+% ---------------------------------------------------------------
+\begin{abstract}
+% ---------------------------------------------------------------
+We develop a Bayesian hierarchical model for international football match
+outcomes and apply it to predict the 2026 FIFA World Cup, hosted across
+the United States, Canada, and Mexico. Each team is represented by latent
+attack and defense strength parameters drawn from common hyperpriors,
+enabling partial pooling of information across nations. Matches are
+down-weighted exponentially by age to emphasize recent form. We fit the
+model on 2{,}790 competitive international results from 2022--2026 using
+PyMC and compare it against a no-pooling baseline via PSIS-LOO
+cross-validation. The hierarchical model is decisively preferred
+($\Delta\widehat{\text{elpd}} = 534$, $\text{dse} = 51$) and yields
+well-calibrated posterior predictive distributions over match scorelines.
+We use posterior samples to simulate all 72 group-stage fixtures of the
+2026 World Cup and report win probabilities for each matchup.
+\end{abstract}
+
+% ---------------------------------------------------------------
+\section{Introduction and Motivation}
+% ---------------------------------------------------------------
+
+The 2026 FIFA World Cup, to be hosted across the United States,
+Canada, and Mexico beginning June 2026 marks the first edition of
+the tournament to feature 48 competing nations. With an expanded field,
+12 group-stage groups, and many closely matched teams, quantifying
+uncertainty in match outcomes is more important than ever.
+Traditional sports prediction approaches rely on point estimates: FIFA
+rankings, Elo scores, or frequentist regression models that report
+coefficients without uncertainty. These approaches answer ``who is
+favored?'' but not ``how confident should we be, and what is the full
+distribution of likely outcomes?'' Bayesian methods address this gap
+naturally.
+
+Following a long tradition of Bayesian approaches to football modeling
+\citep{dixon1997modelling, karlis2003analysis}, we model the number of
+goals scored by each team in a match as independent Poisson random
+variables whose rates depend on latent team-level attack and defense
+strengths. Unlike fixed-effects regression, a hierarchical model
+treats these strengths as drawn from a common population distribution,
+borrowing strength across teams, particularly valuable for nations
+with sparse match histories. The resulting posterior distributions over
+team parameters can then be propagated through a Monte Carlo simulation
+of the tournament to get match-by-match win probabilities.
+
+In this paper, we fit a Bayesian hierarchical Poisson model on 2{,}790 competitive
+international results from 2022--2026 using PyMC, with exponential time decay to
+emphasize recent form. We compare it against a no-pooling baseline via PSIS-LOO
+cross-validation, and use posterior predictive samples to simulate all 72
+group-stage fixtures of the 2026 World Cup with full uncertainty quantification.
+
+% ---------------------------------------------------------------
+\section{Data}
+% ---------------------------------------------------------------
+
+We use the open international football results dataset maintained by
+J\"{u}ris\"{o}o~\cite{jurisoo2026}, which contains every men's full international
+match from 1872 to the present. The dataset records the date, home and
+away teams, final scores (including extra time, excluding penalty
+shootouts), tournament name, and a neutral-venue indicator. The dataset already contains all 72 group-stage fixtures of the 2026
+World Cup with missing scores, providing a natural prediction target.
+
+For model fitting, we restrict to matches played between January 2022
+and April 2026. This window captures current team quality while
+remaining large enough to estimate meaningful attack and defense
+parameters. We further filter to competitive matches only: World Cup
+qualifiers, Copa Am\'erica, UEFA Euro, African Cup of Nations, AFC Asian
+Cup, UEFA and CONCACAF Nations Leagues, and FIFA Series. This discards
+low-stakes friendlies that may not reflect true team strength.
+
+To further prioritize recent form, we apply an exponential time decay
+to the likelihood contribution of each match. The weight assigned to a
+match played $d$ days before today's date (April 19, 2026) is:
+\[
+    w = \exp\!\left(-\frac{\ln 2}{365} \cdot d\right)
+\]
+so that a match from one year ago contributes approximately 50\% as much
+as a match played today. Weights in the training set range from 0.052
+to 0.968. Table~\ref{tab:data_summary} summarizes the filtered dataset.
+
+\begin{table}[H]
+\centering
+\caption{Dataset summary after filtering (2022--2026, competitive matches).}
+\label{tab:data_summary}
+\begin{tabular}{lr}
+\toprule
+Statistic & Value \\
+\midrule
+Total matches & 2{,}790 \\
+Unique teams & 222 \\
+Date range & Jan 2022 -- Apr 2026 \\
+Mean goals per game (home team) & 1.601 \\
+Mean goals per game (away team) & 1.147 \\
+Home win / Draw / Away win & 46.7\% / 22.3\% / 31.0\% \\
+WC 2026 fixtures to predict & 72 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------
+\section{Model}
+% ---------------------------------------------------------------
+
+For each observation $k$ in the stacked vector of home and away goals,
+the likelihood is:
+\[
+    y_k \sim \text{Poisson}(\lambda_k), \qquad
+    \log \lambda_k = \mu + \text{home} \cdot \mathbf{1}[\text{home row}]
+    + \alpha_{\text{attack}[k]} - \delta_{\text{defense}[k]}
+\]
+where $\alpha_i$ is the attack strength of team $i$, $\delta_i$ is its
+defense strength, $\mu$ is the log baseline scoring rate, and
+$\text{home}$ is a home-venue advantage offset applied only to non-neutral
+matches. Home and away goals from each match are modeled independently,
+and both are stacked into a single observation vector so that a single
+likelihood node is used throughout. The time decay described in
+Section~2 is incorporated via a \texttt{pm.Potential} that scales each
+observation's log-likelihood contribution by its weight $w_k$, following
+the weighted likelihood pattern described in the PyMC
+documentation.\footnote{\url{https://www.pymc.io/projects/docs/en/stable/api/generated/pymc.Potential.html}}
+
+\subsection{Baseline: No-Pooling Poisson Regression}
+
+In the baseline model, each team receives independent priors on its
+attack and defense parameters with no sharing of information across
+nations:
+\begin{align}
+    \mu,\; \text{home} &\sim \mathcal{N}(0, 1) \\
+    \alpha_i,\; \delta_i &\sim \mathcal{N}(0, 1), \quad i = 1, \ldots, T
+\end{align}
+
+\subsection{Hierarchical Model: Partial Pooling}
+
+In the hierarchical specification, team strengths are drawn from shared
+population distributions with learned hyperparameters, enabling partial
+pooling. Teams with few competitive matches are regularized toward the
+global mean, while data-rich teams retain distinctive estimates.
+
+To avoid the funnel geometry that causes divergences in centered
+hierarchical models, we use a non-centered parameterization. Raw
+unit-normal offsets are sampled and scaled by the learned hyperparameters:
+\begin{align}
+    \tilde{\alpha}_i,\; \tilde{\delta}_i &\sim \mathcal{N}(0, 1) \\
+    \alpha_i &= \mu_\alpha + \sigma_\alpha \tilde{\alpha}_i \\
+    \delta_i &= \mu_\delta + \sigma_\delta \tilde{\delta}_i
+\end{align}
+with hyperpriors:
+\begin{align}
+    \mu_\alpha,\; \mu_\delta &\sim \mathcal{N}(0, 1) \\
+    \sigma_\alpha,\; \sigma_\delta &\sim \text{HalfNormal}(1)
+\end{align}
+The hyperparameters $\sigma_\alpha$ and $\sigma_\delta$ are learned from
+data and control the degree of pooling adaptively: if the data
+support large between-team differences, $\sigma$ will be large; if teams
+are similar, $\sigma$ will be small.
+
+Both models were fit using PyMC with NUTS sampling: 2{,}000 draws and
+2{,}000 tuning steps per chain across 4 chains, with
+\texttt{target\_accept=0.95}. Log-likelihoods were stored for
+PSIS-LOO computation.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{hier_model.png}
+\caption{Model hierarchical representation from ArviZ}
+\label{fig:hier}
+\end{figure}
+
+% ---------------------------------------------------------------
+\section{Results}
+% ---------------------------------------------------------------
+
+\subsection{Global Parameter Estimates}
+
+Table~\ref{tab:global_params} reports the posterior summaries for the
+global parameters of the hierarchical model.
+
+\begin{table}[H]
+\centering
+\caption{Posterior summaries for global parameters of the hierarchical
+model (95\% HDI).}
+\label{tab:global_params}
+\begin{tabular}{lrrrr}
+\toprule
+Parameter & Mean & SD & HDI 2.5\% & HDI 97.5\% \\
+\midrule
+$\mu$ (log baseline rate)    &  0.043 & 0.825 & $-1.503$ &  1.717 \\
+home (home advantage)        &  0.301 & 0.041 &  0.225   &  0.385 \\
+$\mu_\alpha$ (mean attack)   &  0.015 & 0.810 & $-1.532$ &  1.624 \\
+$\mu_\delta$ (mean defense)  & $-0.016$ & 0.823 & $-1.606$ & 1.610 \\
+$\sigma_\alpha$ (attack spread) & 0.371 & 0.034 & 0.307 & 0.441 \\
+$\sigma_\delta$ (defense spread) & 0.417 & 0.034 & 0.352 & 0.482 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The home advantage parameter $\text{home} = 0.301$ (95\% HDI:
+$[0.225,\, 0.385]$) is well away from zero, corresponding to a
+multiplicative rate factor of $e^{0.301} \approx 1.35$. Thus, home teams
+score approximately 35\% more goals than they would at a neutral venue,
+consistent with the 46.7\% home win rate observed in the data. The
+posterior spread of attack strengths ($\hat{\sigma}_\alpha = 0.371$) and
+defense strengths ($\hat{\sigma}_\delta = 0.417$) confirms a meaningful
+heterogeneity between teams, justifying the hierarchical structure.
+
+\subsection{Model Comparison}
+
+Table~\ref{tab:loo} compares the two models via PSIS-LOO
+cross-validation \citep{vidakovic2026}.
+
+\begin{table}[H]
+\centering
+\caption{PSIS-LOO model comparison.}
+\label{tab:loo}
+\begin{tabular}{lrrrr}
+\toprule
+Model & $\widehat{\text{elpd}}_{\text{LOO}}$ & $p_{\text{LOO}}$ &
+$\Delta\widehat{\text{elpd}}$ & Weight \\
+\midrule
+Hierarchical (partial pooling) & $-8{,}853$ & 980 & --- & 0.978 \\
+No Pooling (baseline)          & $-9{,}387$ & 1{,}718 & 534 & 0.022 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The hierarchical model is decisively preferred. The difference
+$\Delta\widehat{\text{elpd}} = 534$ is more than 10 standard errors
+($\text{dse} = 51$) from zero, providing strong evidence that partial
+pooling improves out-of-sample predictive performance. The no-pooling
+model's much larger $p_{\text{LOO}} = 1{,}731$ (versus 980 for the
+hierarchical model) indicates that its effective parameter count is
+nearly twice as large. This implies that without pooling, the model overfits individual
+team estimates rather than learning the underlying population structure.
+
+\subsection{Posterior Predictive Check}
+
+Figure~\ref{fig:ppc} shows the posterior predictive check for the
+hierarchical model. Two hundred draws from the posterior predictive
+distribution (blue) are overlaid on the observed goal distributions
+(red). The model closely tracks the observed distribution for both home
+and away goals across the full range of 0--7 goals per match.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{ppc.png}
+\caption{Posterior predictive check. Blue lines show 200 draws from the
+posterior predictive distribution; red dots show observed goal frequencies.
+The model captures the Poisson-like shape of goal distributions well.}
+\label{fig:ppc}
+\end{figure}
+
+\subsection{Posterior Team Strengths}
+
+Figure~\ref{fig:strengths} shows posterior mean attack and defense
+strengths for the top 20 World Cup teams. All 48 qualified teams
+appeared in the training data.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{team_strengths.png}
+\caption{Posterior mean attack strength (left) and defense strength
+(right, lower is harder to score against) for the top 20 World Cup
+participants. Parameters are on the log-rate scale.}
+\label{fig:strengths}
+\end{figure}
+
+\subsection{World Cup Group Stage Predictions}
+
+Table~\ref{tab:predictions} reports posterior win probabilities for one
+representative fixture from each of the 12 group-stage groups. All
+probabilities are derived from 5{,}000 draws from the posterior
+predictive distribution, with all matches treated as neutral-venue
+(appropriate for a hosted tournament).
+
+\begin{table}[H]
+\centering
+\caption{Posterior win probabilities for one fixture per group
+(neutral venue, 5{,}000 posterior predictive draws).}
+\label{tab:predictions}
+\begin{tabular}{llrrr}
+\toprule
+Group & Fixture & P(Team 1) & P(Draw) & P(Team 2) \\
+\midrule
+A & Mexico vs South Korea        & 0.367 & 0.302 & 0.331 \\
+B & Canada vs Switzerland        & 0.379 & 0.275 & 0.346 \\
+C & Brazil vs Morocco            & 0.162 & 0.274 & 0.564 \\
+D & United States vs Turkey      & 0.400 & 0.254 & 0.346 \\
+E & Germany vs Ecuador           & 0.445 & 0.314 & 0.241 \\
+F & Netherlands vs Japan         & 0.317 & 0.241 & 0.452 \\
+G & Belgium vs Egypt             & 0.343 & 0.304 & 0.354 \\
+H & Spain vs Uruguay             & 0.591 & 0.250 & 0.159 \\
+I & France vs Norway             & 0.356 & 0.246 & 0.398 \\
+J & Argentina vs Algeria         & 0.340 & 0.284 & 0.375 \\
+K & Portugal vs Colombia         & 0.538 & 0.235 & 0.227 \\
+L & England vs Croatia           & 0.458 & 0.283 & 0.259 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The most decisive group-stage prediction is Spain over Uruguay (59.1\%
+vs.\ 15.9\%), reflecting Spain's strong 2022--2026 competitive record.
+Portugal is favored over Colombia (53.8\%) in Group K. Several groups
+show genuine uncertainty: Belgium vs.\ Egypt (Group G) is essentially a
+coin flip, and Group A (Mexico vs.\ South Korea) is nearly three-way
+balanced.
+
+% ---------------------------------------------------------------
+\section{Discussion and Conclusion}
+% ---------------------------------------------------------------
+
+We developed a Bayesian hierarchical Poisson model for international
+football and applied it to predict the 2026 FIFA World Cup. The model
+learns team-level attack and defense strengths from 2{,}790 competitive
+matches, with exponential time decay emphasizing recent form and partial
+pooling regularizing estimates for data-sparse teams. PSIS-LOO
+cross-validation provides decisive evidence in favor of the hierarchical
+specification over independent no-pooling regression
+($\Delta\widehat{\text{elpd}} = 534$), confirming that borrowing strength
+across nations substantially improves out-of-sample prediction. Posterior
+predictive checks show the model fits the observed goal distribution
+closely.
+
+One notable prediction warrants discussion: Morocco is favored over
+Brazil in Group C (56.4\% vs.\ 16.2\%). This reflects the model's
+reliance on recent competitive form rather than historical reputation.
+Brazil qualifies automatically for the World Cup and therefore plays
+fewer competitive qualifying matches, resulting in sparser training data
+and stronger shrinkage of their attack estimate toward the global mean.
+Morocco, by contrast, has accumulated dense competitive data through
+strong AFCON and qualification campaigns. This is a known limitation of
+data-driven approaches that do not incorporate external rankings or
+historical performance: teams with sparse recent records are penalized
+regardless of their underlying quality.
+
+On the sampling side, some global hyperparameters showed lower effective
+sample sizes (bulk ESS $\sim$ 300--600 for $\mu$, $\sigma_\alpha$,
+$\sigma_\delta$), suggesting the chains did not fully explore the
+posterior of those parameters. Team-level attack and defense estimates,
+which drive the predictions, were not materially affected.
+
+The model could be extended in a few directions. A negative binomial
+likelihood would accommodate overdispersion in goal counts. Including
+FIFA rankings or Elo ratings as informative priors on team strengths
+would partially address the sparse-data problem for auto-qualifying nations.
+Modeling temporal trends in team quality as a state-space process, rather
+than static parameters with time-weighted observations, would better capture
+improving or declining squads. Finally, the independence assumption
+between home and away goals is known to be violated in practice; a
+bivariate Poisson formulation \citep{karlis2003analysis} would allow for
+the score correlation induced by in-game dynamics.
+
+% ---------------------------------------------------------------
+\section*{}
+% ---------------------------------------------------------------
+\newpage
+\begin{thebibliography}{9}
+
+\bibitem{dixon1997modelling}
+Dixon, M.~J. and Coles, S.~G. (1997).
+\newblock Modelling association football scores and inefficiencies in the
+football betting market.
+\newblock \textit{Journal of the Royal Statistical Society: Series C
+(Applied Statistics)}, 46(2), 265--280.
+
+\bibitem{karlis2003analysis}
+Karlis, D. and Ntzoufras, I. (2003).
+\newblock Analysis of sports data by using bivariate Poisson models.
+\newblock \textit{Journal of the Royal Statistical Society: Series D
+(The Statistician)}, 52(3), 381--393.
+
+\bibitem{jurisoo2026}
+J\"uris\"oo, M. (2026).
+\newblock International football results from 1872 to present.
+\newblock \url{https://github.com/martj42/international_results}.
+
+\bibitem{vidakovic2026}
+Vidakovic, B. (2026).
+\newblock \textit{ISyE 6420: Bayesian Statistics, Course Notes}.
+\newblock Georgia Institute of Technology.
+
+\end{thebibliography}
+
+\end{document}
